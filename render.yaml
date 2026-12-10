@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: pernas-leves-webhook
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python webhook-mercado-pago.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: EBOOK_PATH
+        value: pernas-leves-ebook.pdf
+      - key: EBOOK_PRICE_BRL
+        value: "27"
+      # As credenciais abaixo NÃO vão neste arquivo.
+      # Preencher depois, no painel do Render, em Environment:
+      # MP_ACCESS_TOKEN, MP_WEBHOOK_SECRET, SMTP_HOST, SMTP_PORT,
+      # SMTP_USER, SMTP_PASSWORD, FROM_EMAIL
