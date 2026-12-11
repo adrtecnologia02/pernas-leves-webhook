@@ -27,14 +27,34 @@ Para rodar:
 
 import hashlib
 import hmac
+import json
 import os
 import smtplib
 import ssl
+import threading
+import time
 from email.message import EmailMessage
 from pathlib import Path
 
 import requests
 from flask import Flask, jsonify, request
+
+# IDs de pagamentos já entregues, para não enviar o e-book 2 vezes.
+SENT_FILE = Path("/tmp/pernas-leves-enviados.json")
+_enviados = set()
+try:
+    if SENT_FILE.exists():
+        _enviados = set(json.loads(SENT_FILE.read_text()))
+except Exception:
+    _enviados = set()
+
+
+def _marcar_enviado(payment_id):
+    _enviados.add(str(payment_id))
+    try:
+        SENT_FILE.write_text(json.dumps(sorted(_enviados)))
+    except Exception:
+        pass
 
 app = Flask(__name__)
 
@@ -66,7 +86,10 @@ def verificar_assinatura(raw_body: bytes, signature_header: str) -> bool:
         app.logger.warning("MP_WEBHOOK_SECRET vazio: assinatura não validada.")
         return True
     if not signature_header:
-        return False
+        # Aviso antigo do Mercado Pago pode vir sem assinatura; a
+        # confirmação real é feita na API, então não bloqueia.
+        app.logger.warning("Sem x-signature: prosseguindo com verificação na API.")
+        return True
     # Formato: ts=...,v1=<hmac>
     parts = dict(p.split("=", 1) for p in signature_header.split(",") if "=" in p)
     ts, v1 = parts.get("ts", ""), parts.get("v1", "")
@@ -136,6 +159,75 @@ Aviso: este é um material educativo. Não substitui consulta médica.
     return True
 
 
+def processar_pagamento(pagamento):
+    """Envia o e-book se o pagamento estiver aprovado e no valor certo.
+    Devolve True se enviou agora, False caso contrário."""
+    payment_id = str(pagamento.get("id") or "")
+    if not payment_id or payment_id in _enviados:
+        return False
+    status = pagamento.get("status")
+    valor = float(pagamento.get("transaction_amount") or 0)
+    email = (pagamento.get("payer") or {}).get("email", "")
+    nome = (pagamento.get("payer") or {}).get("first_name", "")
+    app.logger.info("Pagamento %s: status=%s valor=%s email=%s", payment_id, status, valor, email)
+    if status != "approved":
+        return False
+    if valor < EBOOK_PRICE_BRL:
+        app.logger.error("Valor %s abaixo de R$%s no pagamento %s", valor, EBOOK_PRICE_BRL, payment_id)
+        return False
+    if not email:
+        app.logger.error("Pagamento %s aprovado sem e-mail do pagador", payment_id)
+        return False
+    if enviar_ebook(email, nome):
+        _marcar_enviado(payment_id)
+        app.logger.info("E-book enviado para %s (pagamento %s)", email, payment_id)
+        return True
+    return False
+
+
+def verificar_pagamentos_recentes():
+    """Verificação automática: pergunta ao Mercado Pago se há pagamentos
+    aprovados novos, sem depender da notificação (webhook)."""
+    if not MP_ACCESS_TOKEN:
+        app.logger.error("MP_ACCESS_TOKEN vazio: verificação automática impossível.")
+        return {"ok": False, "erro": "sem token"}
+    try:
+        r = requests.get(
+            "https://api.mercadopago.com/v1/payments/search?sort=date_created&criteria=desc&limit=20",
+            headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"},
+            timeout=20,
+        )
+    except Exception as e:
+        app.logger.error("Erro ao buscar pagamentos: %s", e)
+        return {"ok": False, "erro": str(e)}
+    if r.status_code != 200:
+        app.logger.error("Mercado Pago devolveu %s na busca de pagamentos", r.status_code)
+        return {"ok": False, "erro": f"MP {r.status_code}"}
+    enviados = 0
+    for pagamento in (r.json().get("results") or []):
+        if processar_pagamento(pagamento):
+            enviados += 1
+    return {"ok": True, "enviados": enviados}
+
+
+def _loop_verificacao():
+    while True:
+        time.sleep(120)
+        try:
+            verificar_pagamentos_recentes()
+        except Exception as e:
+            app.logger.error("Loop de verificação falhou: %s", e)
+
+
+threading.Thread(target=_loop_verificacao, daemon=True).start()
+
+
+@app.route("/verificar", methods=["GET", "POST"])
+def verificar_agora():
+    """Verificação manual: chama agora a busca de pagamentos aprovados."""
+    return jsonify(verificar_pagamentos_recentes()), 200
+
+
 @app.route("/webhook/mercado-pago", methods=["POST"])
 def webhook_mercado_pago():
     """Endpoint que o Mercado Pago chama quando um pagamento muda de estado."""
@@ -145,7 +237,7 @@ def webhook_mercado_pago():
     topic = dados.get("type") or dados.get("topic") or ""
     if not payment_id:
         return jsonify({"ok": True, "motivo": "sem payment_id, ignorado"}), 200
-    if topic and topic not in ("payment",):
+    if topic and not str(topic).startswith("payment"):
         return jsonify({"ok": True, "motivo": f"topic {topic} ignorado"}), 200
 
     if not verificar_assinatura(request.data, request.headers.get("x-signature", "")):
@@ -155,23 +247,7 @@ def webhook_mercado_pago():
     if not pagamento:
         return jsonify({"ok": False, "erro": "não foi possível confirmar o pagamento"}), 200
 
-    status = pagamento.get("status")
-    valor = float(pagamento.get("transaction_amount") or 0)
-    email = (pagamento.get("payer") or {}).get("email", "")
-    nome = (pagamento.get("payer") or {}).get("first_name", "")
-    app.logger.info("Pagamento %s: status=%s valor=%s email=%s", payment_id, status, valor, email)
-
-    # Só liberta o e-book com pagamento APROVADO e valor igual ao do e-book.
-    if status != "approved":
-        return jsonify({"ok": True, "motivo": f"status {status}, e-book não enviado"}), 200
-    if valor < EBOOK_PRICE_BRL:
-        app.logger.error("Valor %s abaixo de R$%s no pagamento %s", valor, EBOOK_PRICE_BRL, payment_id)
-        return jsonify({"ok": True, "motivo": "valor abaixo do preço, e-book não enviado"}), 200
-    if not email:
-        app.logger.error("Pagamento %s aprovado sem e-mail do pagador", payment_id)
-        return jsonify({"ok": True, "motivo": "sem e-mail, e-book não enviado"}), 200
-
-    enviado = enviar_ebook(email, nome)
+    enviado = processar_pagamento(pagamento)
     return jsonify({"ok": enviado, "payment_id": payment_id}), 200
 
 
