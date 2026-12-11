@@ -63,7 +63,7 @@ MP_ACCESS_TOKEN = os.environ.get("MP_ACCESS_TOKEN", "")  # Access Token do Merca
 MP_WEBHOOK_SECRET = os.environ.get("MP_WEBHOOK_SECRET", "")  # Chave secreta do webhook, se configurada
 EBOOK_PATH = os.environ.get(
     "EBOOK_PATH",
-    str(Path(__file__).parent.parent / "ebook-pernas-leves" / "pernas-leves-ebook.pdf"),
+    str(Path(__file__).parent / "pernas-leves-ebook.pdf"),
 )
 EBOOK_PRICE_BRL = float(os.environ.get("EBOOK_PRICE_BRL", "27"))
 
@@ -205,7 +205,10 @@ def verificar_pagamentos_recentes():
         return {"ok": False, "erro": f"MP {r.status_code}"}
     enviados = 0
     for pagamento in (r.json().get("results") or []):
-        if processar_pagamento(pagamento):
+        # A busca lista pagamentos sem o e-mail do pagador; é preciso
+        # buscar cada pagamento por ID para ter o e-mail completo.
+        completo = verificar_pagamento(str(pagamento.get("id") or ""))
+        if completo and processar_pagamento(completo):
             enviados += 1
     return {"ok": True, "enviados": enviados}
 
