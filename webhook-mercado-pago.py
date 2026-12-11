@@ -152,10 +152,20 @@ Aviso: este é um material educativo. Não substitui consulta médica.
         filename="pernas-leves-ebook.pdf",
     )
     context = ssl.create_default_context()
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-        server.starttls(context=context)
-        server.login(SMTP_USER, SMTP_PASSWORD)
-        server.send_message(msg)
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
+            server.starttls(context=context)
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.send_message(msg)
+    except Exception:
+        # Render pode bloquear a porta 587; tenta a porta segura 465.
+        try:
+            with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=20, context=context) as server:
+                server.login(SMTP_USER, SMTP_PASSWORD)
+                server.send_message(msg)
+        except Exception as e:
+            app.logger.error("Falha ao enviar e-mail para %s: %s", destinatario, e)
+            return False
     return True
 
 
