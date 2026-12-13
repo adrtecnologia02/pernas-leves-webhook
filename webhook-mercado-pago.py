@@ -2,7 +2,8 @@
 Entrega automática do e-book Pernas Leves via webhook do Mercado Pago.
 
 Como funciona:
-1. A cliente paga R$27 no checkout do Mercado Pago (link criado pelo Robson).
+1. A cliente paga na própria página: Pix QR/copia-cola ou cartão até 3x
+   tokenizado pelo SDK/Brick do Mercado Pago (sem redirect).
 2. O Mercado Pago avisa este servidor com um webhook (notificação de pagamento).
 3. Este script confere o pagamento na API do Mercado Pago (não confia só no
    aviso que chegou) e, se o status for "approved", envia o e-book em PDF
@@ -30,6 +31,7 @@ import re
 import hmac
 import json
 import os
+import secrets
 import smtplib
 import ssl
 import threading
@@ -83,14 +85,84 @@ def _parse_data(valor):
     except Exception:
         return None
 
-def registrar_pedido_pendente(nome, email, pedido_id=None, preco=None):
+def registrar_pedido_pendente(nome, email, pedido_id=None, preco=None, **extras):
     agora = datetime.now(timezone.utc)
     pedido = {"id": pedido_id or str(uuid.uuid4()), "nome": nome, "email": email, "criado_em": agora.isoformat(), "status": "pendente", "preco_brl": preco}
+    pedido.update(extras)
     with _pending_lock:
         pedidos = [x for x in _ler_pendentes() if (_parse_data(x.get("criado_em")) or agora) > agora - timedelta(days=2)]
         pedidos.append(pedido)
         _salvar_pendentes(pedidos)
     return pedido
+
+def buscar_pedido(pedido_id):
+    for pedido in _ler_pendentes():
+        if pedido.get("id") == str(pedido_id or ""):
+            return dict(pedido)
+    return None
+
+def buscar_pedido_por_cliente(client_request_id):
+    if not client_request_id:
+        return None
+    for pedido in _ler_pendentes():
+        if pedido.get("client_request_id") == str(client_request_id):
+            return dict(pedido)
+    return None
+
+def atualizar_pedido(pedido_id, **campos):
+    with _pending_lock:
+        pedidos = _ler_pendentes()
+        atualizado = None
+        for pedido in pedidos:
+            if pedido.get("id") == str(pedido_id or ""):
+                pedido.update(campos)
+                atualizado = dict(pedido)
+        if atualizado:
+            _salvar_pendentes(pedidos)
+        return atualizado
+
+def _hash_token(token):
+    return hashlib.sha256(str(token or "").encode()).hexdigest()
+
+def _token_status_valido(pedido, token):
+    esperado = str((pedido or {}).get("status_token_hash") or "")
+    return bool(esperado and token and hmac.compare_digest(esperado, _hash_token(token)))
+
+def cpf_valido(cpf):
+    digitos = re.sub(r"\D", "", str(cpf or ""))
+    if len(digitos) != 11 or len(set(digitos)) == 1:
+        return False
+    for tamanho in (9, 10):
+        soma = sum(int(digitos[i]) * (tamanho + 1 - i) for i in range(tamanho))
+        verificador = (soma * 10) % 11
+        if verificador == 10:
+            verificador = 0
+        if verificador != int(digitos[tamanho]):
+            return False
+    return True
+
+def _origem_permitida():
+    origem = request.headers.get("Origin", "").rstrip("/")
+    if not origem:
+        return False
+    extras = {x.strip().rstrip("/") for x in os.environ.get("ALLOWED_ORIGINS", "").split(",") if x.strip()}
+    if origem in extras:
+        return True
+    u = urlparse(origem)
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and host.endswith(".netlify.app") or host in ("localhost", "127.0.0.1")
+
+_criacao_pagamento = {}
+def _limite_criacao_ok():
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+    agora = time.time()
+    recentes = [t for t in _criacao_pagamento.get(ip, []) if agora - t < 600]
+    if len(recentes) >= 10:
+        _criacao_pagamento[ip] = recentes
+        return False
+    recentes.append(agora)
+    _criacao_pagamento[ip] = recentes
+    return True
 
 def reivindicar_pedido_pendente(pagamento):
     """Casa sem ambiguidade: um único pedido pendente criado antes do pagamento
@@ -186,8 +258,13 @@ CONFIG_PADRAO = {
     "subhead": "Um guia prático, em PDF, com rotina, exercícios, alimentação e cuidado com a pele — para cuidar das pernas todos os dias, em casa.",
     "cta_text": "QUERO O E-BOOK PERNAS LEVES",
     "whatsapp_url": os.environ.get("WHATSAPP_URL", "https://wa.me/5555962277942"),
-    "upsell_url": os.environ.get("UPSELL_URL", "https://venaliv.com.br/siteoficial?4f=1nALL027"),
-    "checkout_url": "",  # vazio = checkout dinâmico Mercado Pago (recomendado)
+    # Rota antiga /siteoficial respondeu 404 em 13/12/2026. Não inventar
+    # substituta: admin informa o link de afiliado confirmado pelo produtor.
+    "upsell_url": os.environ.get("UPSELL_URL", ""),
+    "checkout_url": "",  # legado; checkout transparente Pix/cartão é o padrão
+    # Public Key do Mercado Pago (não é segredo): necessária ao Brick de
+    # cartão para tokenizar no navegador. Access Token nunca sai do servidor.
+    "mp_public_key": os.environ.get("MP_PUBLIC_KEY", ""),
     "kit3_brl": 399, "kit6_brl": 599, "kit9_brl": 799,  # só exibição (Venaliv)
 }
 _HOSTS = {
@@ -226,6 +303,11 @@ def _validar_config(dados, parcial=True):
             v = _url_valida(campo, valor)
             if v is None: return None, f"Link inválido ou fora do domínio permitido: {campo}."
             limpo[campo] = v
+        elif campo == "mp_public_key":
+            chave = str(valor or "").strip()
+            if chave and not re.fullmatch(r"(APP_USR|TEST)-[A-Za-z0-9-]{20,120}", chave):
+                return None, "Public Key do Mercado Pago inválida."
+            limpo[campo] = chave
         elif campo in ("kit3_brl", "kit6_brl", "kit9_brl"):
             try: v = round(float(str(valor).replace(",", ".")), 2)
             except Exception: return None, f"Valor inválido: {campo}."
@@ -268,7 +350,7 @@ def _cors(resp):
     if origem.endswith(".netlify.app"):
         resp.headers["Access-Control-Allow-Origin"] = origem
         resp.headers["Vary"] = "Origin"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Order-Token"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     return resp
 
@@ -458,39 +540,44 @@ Aviso: este é um material educativo. Não substitui consulta médica.
     return True
 
 
+_process_lock = threading.Lock()
+
 def processar_pagamento(pagamento):
-    """Envia o e-book se o pagamento estiver aprovado e no valor certo.
-    Devolve True se enviou agora, False caso contrário."""
-    payment_id = str(pagamento.get("id") or "")
-    if not payment_id or payment_id in _enviados:
-        return False
-    status = pagamento.get("status")
-    valor = float(pagamento.get("transaction_amount") or 0)
-    email = (pagamento.get("payer") or {}).get("email", "")
-    nome = (pagamento.get("payer") or {}).get("first_name", "")
-    app.logger.info("Pagamento %s: status=%s valor=%s email=%s", payment_id, status, valor, email)
-    if status != "approved":
-        return False
-    preco_esperado = _preco_do_pedido(pagamento)
-    if valor < preco_esperado:
-        app.logger.error("Valor %s abaixo de R$%s no pagamento %s", valor, preco_esperado, payment_id)
-        return False
-    pedido = None
-    if not email_valido(email):
+    """Envia o e-book se aprovado e no valor combinado. Serializado para
+    webhook e polling não entregarem em duplicidade."""
+    with _process_lock:
+        payment_id = str(pagamento.get("id") or "")
+        if not payment_id or payment_id in _enviados:
+            return False
+        status = pagamento.get("status")
+        valor = float(pagamento.get("transaction_amount") or 0)
+        email = (pagamento.get("payer") or {}).get("email", "")
+        nome = (pagamento.get("payer") or {}).get("first_name", "")
+        app.logger.info("Pagamento %s: status=%s valor=%s", payment_id, status, valor)
+        if status != "approved":
+            return False
+        preco_esperado = _preco_do_pedido(pagamento)
+        if valor < preco_esperado:
+            app.logger.error("Valor %s abaixo de R$%s no pagamento %s", valor, preco_esperado, payment_id)
+            return False
+        # Pedido criado na página é a fonte do e-mail de entrega (Pix pode
+        # não trazer e-mail do pagador). Reivindicar também fecha o pedido.
         pedido = reivindicar_pedido_pendente(pagamento)
-        if not pedido:
+        if pedido:
+            email, nome = pedido["email"], pedido.get("nome", nome)
+        elif not email_valido(email):
             app.logger.error("Pagamento %s aprovado sem e-mail válido e sem pedido pendente único", payment_id)
             return False
-        email, nome = pedido["email"], pedido.get("nome", nome)
-    sucesso = enviar_ebook(email, nome)
-    if pedido:
-        concluir_pedido_pendente(payment_id, sucesso)
-    if sucesso:
-        _marcar_enviado(payment_id)
-        app.logger.info("E-book enviado (pagamento %s)", payment_id)
-        return True
-    return False
-
+        sucesso = enviar_ebook(email, nome)
+        if pedido:
+            concluir_pedido_pendente(payment_id, sucesso)
+            if sucesso:
+                atualizar_pedido(pedido["id"], status_pagamento="approved", entrega_enviada=True)
+        if sucesso:
+            _marcar_enviado(payment_id)
+            app.logger.info("E-book enviado (pagamento %s)", payment_id)
+            return True
+        return False
 
 def verificar_pagamentos_recentes():
     """Verificação automática: pergunta ao Mercado Pago se há pagamentos
@@ -531,6 +618,291 @@ def _loop_verificacao():
 
 threading.Thread(target=_loop_verificacao, daemon=True).start()
 
+
+# --- v8 checkout transparente: Pix QR/copia-cola + cartão tokenizado ---
+def _json_resposta(r):
+    try:
+        dados = r.json()
+        return dados if isinstance(dados, dict) else {}
+    except Exception:
+        return {}
+
+def _post_pagamento_mp(payload, idempotency_key):
+    return requests.post(
+        "https://api.mercadopago.com/v1/payments",
+        headers={
+            "Authorization": f"Bearer {MP_ACCESS_TOKEN}",
+            "Content-Type": "application/json",
+            "X-Idempotency-Key": idempotency_key,
+        },
+        json=payload,
+        timeout=20,
+    )
+
+def _status_publico(status, status_detail=""):
+    if status == "approved":
+        return "aprovado"
+    if status in ("pending", "in_process", "in_mediation", "authorized"):
+        return "aguardando"
+    if status in ("cancelled", "expired") or "expired" in str(status_detail):
+        return "expirado"
+    if status in ("rejected", "refunded", "charged_back"):
+        return "recusado"
+    return "aguardando"
+
+def _email_mascarado(email):
+    email = str(email or "")
+    if "@" not in email:
+        return ""
+    local, dominio = email.split("@", 1)
+    return (local[:2] + "***@" + dominio) if local else "***@" + dominio
+
+def _resumo_pagamento(pedido, pagamento):
+    detalhes = pagamento.get("transaction_details") or {}
+    resumo = {
+        "ok": True,
+        "pedido_id": pedido.get("id"),
+        "metodo": pedido.get("metodo") or pagamento.get("payment_method_id"),
+        "status": _status_publico(pagamento.get("status"), pagamento.get("status_detail")),
+        "status_mp": pagamento.get("status"),
+        "status_detail": pagamento.get("status_detail"),
+        "price_brl": pedido.get("preco_brl"),
+        "email_mascarado": _email_mascarado(pedido.get("email")),
+        "entrega_enviada": bool(pedido.get("entrega_enviada") or str(pagamento.get("id") or "") in _enviados),
+    }
+    if pedido.get("metodo") == "cartao" or pagamento.get("installments"):
+        resumo.update({
+            "installments": pagamento.get("installments"),
+            "installment_amount": detalhes.get("installment_amount"),
+            "total_paid_amount": detalhes.get("total_paid_amount"),
+        })
+    if pedido.get("metodo") == "pix":
+        dados = ((pagamento.get("point_of_interaction") or {}).get("transaction_data") or {})
+        resumo["pix"] = {
+            "qr_code": dados.get("qr_code", ""),
+            "qr_code_base64": dados.get("qr_code_base64", ""),
+            "ticket_url": dados.get("ticket_url", ""),
+            "expira_em": pagamento.get("date_of_expiration") or pedido.get("expira_em"),
+        }
+    return resumo
+
+def _validar_comprador(dados):
+    nome = " ".join(str(dados.get("nome") or "").split())[:120]
+    email = str(dados.get("email") or "").strip().lower()
+    cpf = re.sub(r"\D", "", str(dados.get("cpf") or ""))
+    if len(nome) < 3 or not email_valido(email):
+        return None, "Informe nome e e-mail válidos."
+    if not cpf_valido(cpf):
+        return None, "Informe um CPF válido."
+    partes = nome.split()
+    return {
+        "nome": nome,
+        "primeiro_nome": partes[0],
+        "sobrenome": " ".join(partes[1:]) or partes[0],
+        "email": email,
+        "cpf": cpf,
+    }, None
+
+def _client_request_id(dados):
+    valor = str(dados.get("client_request_id") or "").strip()
+    return valor if re.fullmatch(r"[A-Za-z0-9-]{16,80}", valor) else str(uuid.uuid4())
+
+def _erro_json(mensagem, status):
+    resp = jsonify({"ok": False, "erro": mensagem})
+    resp.status_code = status
+    return _cors(resp)
+
+def _preparar_pedido(comprador, metodo, client_request_id):
+    """Reaproveita tentativa idempotente ou cria pedido + token de status.
+    CPF nunca é guardado; token de status só como hash."""
+    existente = buscar_pedido_por_cliente(client_request_id)
+    if existente:
+        if existente.get("email") != comprador["email"] or existente.get("metodo") != metodo:
+            return None, None, "Tentativa inválida. Recarregue a página e tente novamente."
+        token = secrets.token_urlsafe(32)
+        existente = atualizar_pedido(existente["id"], status_token_hash=_hash_token(token)) or existente
+        return existente, token, None
+    token = secrets.token_urlsafe(32)
+    pedido = registrar_pedido_pendente(
+        comprador["nome"], comprador["email"], preco=preco_atual(),
+        metodo=metodo, client_request_id=client_request_id,
+        status_token_hash=_hash_token(token), status_pagamento="criando",
+        entrega_enviada=False,
+    )
+    return pedido, token, None
+
+def _payload_base(pedido, comprador):
+    base = os.environ.get("PUBLIC_BASE_URL", request.host_url.rstrip("/"))
+    return {
+        "transaction_amount": pedido["preco_brl"],
+        "description": "E-book Pernas Leves — Beleza da Aurora",
+        "external_reference": pedido["id"],
+        "notification_url": base + "/webhook/mercado-pago",
+        "statement_descriptor": "BELEZA DA AURORA",
+        "payer": {
+            "email": comprador["email"],
+            "first_name": comprador["primeiro_nome"],
+            "last_name": comprador["sobrenome"],
+            "identification": {"type": "CPF", "number": comprador["cpf"]},
+        },
+        "additional_info": {"items": [{
+            "id": "pernas-leves-ebook",
+            "title": "E-book Pernas Leves — Beleza da Aurora",
+            "quantity": 1,
+            "unit_price": pedido["preco_brl"],
+        }]},
+    }
+
+def _finalizar_criacao(pedido, token, pagamento):
+    payment_id = str(pagamento.get("id") or "")
+    pedido = atualizar_pedido(
+        pedido["id"], payment_id=payment_id,
+        status_pagamento=pagamento.get("status"),
+        expira_em=pagamento.get("date_of_expiration"),
+    ) or pedido
+    if pagamento.get("status") == "approved":
+        processar_pagamento(pagamento)
+        pedido = buscar_pedido(pedido["id"]) or pedido
+    resumo = _resumo_pagamento(pedido, pagamento)
+    resumo["token_status"] = token
+    return _cors(jsonify(resumo))
+
+@app.route("/criar-pix", methods=["POST", "OPTIONS"])
+def criar_pix():
+    """Pix transparente: QR/copia-cola na própria página, sem redirect."""
+    if request.method == "OPTIONS":
+        return _cors(jsonify({"ok": True}))
+    if not _origem_permitida():
+        return _erro_json("Origem não permitida.", 403)
+    if not _limite_criacao_ok():
+        return _erro_json("Muitas tentativas. Aguarde alguns minutos.", 429)
+    dados = request.get_json(silent=True) or {}
+    comprador, erro = _validar_comprador(dados)
+    if erro:
+        return _erro_json(erro, 400)
+    if not MP_ACCESS_TOKEN:
+        return _erro_json("Pagamento indisponível no momento.", 503)
+    pedido, token, erro = _preparar_pedido(comprador, "pix", _client_request_id(dados))
+    if erro:
+        return _erro_json(erro, 409)
+    if pedido.get("payment_id"):
+        pagamento = verificar_pagamento(pedido["payment_id"])
+        if pagamento and pagamento.get("external_reference") == pedido["id"]:
+            if _status_publico(pagamento.get("status"), pagamento.get("status_detail")) in ("aguardando", "aprovado"):
+                return _finalizar_criacao(pedido, token, pagamento)
+            return _erro_json("Este Pix expirou ou foi cancelado. Gere um novo Pix.", 409)
+    payload = _payload_base(pedido, comprador)
+    payload["payment_method_id"] = "pix"
+    payload["date_of_expiration"] = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(timespec="milliseconds")
+    try:
+        r = _post_pagamento_mp(payload, pedido["id"])
+        pagamento = _json_resposta(r)
+    except Exception:
+        app.logger.exception("Falha de rede ao criar Pix")
+        return _erro_json("Não foi possível gerar o Pix. Tente novamente.", 502)
+    dados_pix = ((pagamento.get("point_of_interaction") or {}).get("transaction_data") or {})
+    if r.status_code not in (200, 201) or not pagamento.get("id") or not dados_pix.get("qr_code"):
+        app.logger.error("Mercado Pago não criou Pix: status=%s erro=%s", r.status_code, pagamento.get("error") or pagamento.get("message"))
+        atualizar_pedido(pedido["id"], status_pagamento="erro_criacao")
+        return _erro_json("Não foi possível gerar o Pix. Confira os dados e tente novamente.", 502)
+    return _finalizar_criacao(pedido, token, pagamento)
+
+@app.route("/criar-cartao", methods=["POST", "OPTIONS"])
+def criar_cartao():
+    """Cartão transparente até 3x. Recebe só token do Brick/SDK; número,
+    validade e CVV nunca chegam a este servidor."""
+    if request.method == "OPTIONS":
+        return _cors(jsonify({"ok": True}))
+    if not _origem_permitida():
+        return _erro_json("Origem não permitida.", 403)
+    if not _limite_criacao_ok():
+        return _erro_json("Muitas tentativas. Aguarde alguns minutos.", 429)
+    dados = request.get_json(silent=True) or {}
+    proibidos = {"card_number", "cardNumber", "security_code", "securityCode", "cvv", "expiration_month", "expiration_year"}
+    if proibidos.intersection(dados.keys()):
+        return _erro_json("Dados do cartão devem ser tokenizados pelo Mercado Pago.", 400)
+    comprador, erro = _validar_comprador(dados)
+    if erro:
+        return _erro_json(erro, 400)
+    token_cartao = str(dados.get("token") or "").strip()
+    metodo = str(dados.get("payment_method_id") or "").strip().lower()
+    issuer_id = str(dados.get("issuer_id") or "").strip()
+    try:
+        parcelas = int(dados.get("installments"))
+    except Exception:
+        parcelas = 0
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token_cartao):
+        return _erro_json("Token do cartão inválido. Confira o cartão e tente novamente.", 400)
+    if not re.fullmatch(r"[a-z0-9_-]{2,30}", metodo) or metodo == "pix":
+        return _erro_json("Bandeira do cartão inválida.", 400)
+    if issuer_id and not issuer_id.isdigit():
+        return _erro_json("Emissor do cartão inválido.", 400)
+    if parcelas < 1 or parcelas > 3:
+        return _erro_json("Parcelamento permitido: 1 a 3 vezes.", 400)
+    if not MP_ACCESS_TOKEN:
+        return _erro_json("Pagamento indisponível no momento.", 503)
+    pedido, token, erro = _preparar_pedido(comprador, "cartao", _client_request_id(dados))
+    if erro:
+        return _erro_json(erro, 409)
+    if pedido.get("payment_id"):
+        pagamento = verificar_pagamento(pedido["payment_id"])
+        if pagamento and pagamento.get("external_reference") == pedido["id"]:
+            return _finalizar_criacao(pedido, token, pagamento)
+    payload = _payload_base(pedido, comprador)
+    payload.update({
+        "token": token_cartao,
+        "payment_method_id": metodo,
+        "installments": parcelas,
+        "binary_mode": False,
+    })
+    if issuer_id:
+        payload["issuer_id"] = int(issuer_id)
+    try:
+        r = _post_pagamento_mp(payload, pedido["id"])
+        pagamento = _json_resposta(r)
+    except Exception:
+        app.logger.exception("Falha de rede ao criar pagamento com cartão")
+        return _erro_json("Não foi possível processar o cartão. Tente novamente.", 502)
+    if r.status_code not in (200, 201) or not pagamento.get("id"):
+        app.logger.error("Mercado Pago não criou cartão: status=%s erro=%s", r.status_code, pagamento.get("error") or pagamento.get("message"))
+        atualizar_pedido(pedido["id"], status_pagamento="erro_criacao")
+        return _erro_json("Não foi possível processar o cartão. Confira os dados ou use Pix.", 502)
+    return _finalizar_criacao(pedido, token, pagamento)
+
+@app.route("/pagamento-status", methods=["POST", "OPTIONS"])
+def pagamento_status():
+    """Polling seguro: token por pedido; payment_id nunca vem do navegador.
+    Confirma no Mercado Pago e dispara entrega se aprovado."""
+    if request.method == "OPTIONS":
+        return _cors(jsonify({"ok": True}))
+    if not _origem_permitida():
+        return _erro_json("Origem não permitida.", 403)
+    dados = request.get_json(silent=True) or {}
+    pedido = buscar_pedido(dados.get("pedido_id"))
+    if not pedido or not _token_status_valido(pedido, request.headers.get("X-Order-Token", "")):
+        return _erro_json("Pedido não encontrado.", 404)
+    if not pedido.get("payment_id"):
+        return _cors(jsonify({
+            "ok": True, "pedido_id": pedido["id"], "metodo": pedido.get("metodo"),
+            "status": "aguardando", "price_brl": pedido.get("preco_brl"),
+            "email_mascarado": _email_mascarado(pedido.get("email")),
+            "entrega_enviada": False,
+        }))
+    pagamento = verificar_pagamento(pedido["payment_id"])
+    if not pagamento:
+        return _erro_json("Não foi possível confirmar agora. Tentaremos novamente.", 502)
+    if str(pagamento.get("external_reference") or "") != pedido["id"]:
+        app.logger.error("Status: external_reference divergente no pedido %s", pedido["id"])
+        return _erro_json("Não foi possível confirmar este pedido.", 409)
+    if float(pagamento.get("transaction_amount") or 0) < float(pedido.get("preco_brl") or 0):
+        return _erro_json("Valor do pagamento divergente.", 409)
+    if pagamento.get("status") == "approved":
+        processar_pagamento(pagamento)
+    pedido = atualizar_pedido(
+        pedido["id"], status_pagamento=pagamento.get("status"),
+        entrega_enviada=bool(pedido.get("entrega_enviada") or str(pagamento.get("id") or "") in _enviados),
+    ) or pedido
+    return _cors(jsonify(_resumo_pagamento(pedido, pagamento)))
 
 @app.route("/criar-checkout", methods=["POST", "OPTIONS"])
 def criar_checkout():
@@ -692,7 +1064,7 @@ def webhook_mercado_pago():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "servico": "pernas-leves-webhook", "versao": "v7", "price_brl": preco_atual()}), 200
+    return jsonify({"ok": True, "servico": "pernas-leves-webhook", "versao": "v8", "price_brl": preco_atual()}), 200
 
 
 if __name__ == "__main__":
