@@ -13,9 +13,10 @@ IMPORTANTE — segurança:
 - NENHUMA credencial está escrita neste arquivo. Tudo vem de variáveis de
   ambiente (ver .env.example). Nunca cole access token, senha de e-mail ou
   chave aqui, nem no chat.
-- Este script precisa rodar num servidor (Render, Railway, VPS etc.).
-  Um site estático no Netlify Drop NÃO roda webhook — a presell fica no
-  Netlify, o webhook fica num servidor à parte. Ver WEBHOOK-README.md.
+- Este script roda no Render e serve TAMBÉM a página (index.html em /
+  e obrigado.html em /obrigado.html), sem depender de créditos do
+  Netlify. A cópia no Netlify continua funcionando como reserva,
+  chamando esta mesma API. Ver PUBLICACAO-V8-RENDER.md.
 - O PDF do e-book NÃO fica público na presell. Ele só é enviado por e-mail
   depois do pagamento aprovado, ou liberado na página de obrigado
   (obrigado.html) — que não deve ser divulgada publicamente.
@@ -43,7 +44,7 @@ from email.message import EmailMessage
 from pathlib import Path
 
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_file
 
 # IDs de pagamentos já entregues, para não enviar o e-book 2 vezes.
 SENT_FILE = Path(os.environ.get("SENT_FILE", "/tmp/pernas-leves-enviados.json"))
@@ -150,7 +151,13 @@ def _origem_permitida():
         return True
     u = urlparse(origem)
     host = (u.hostname or "").lower()
-    return u.scheme == "https" and host.endswith(".netlify.app") or host in ("localhost", "127.0.0.1")
+    if host in ("localhost", "127.0.0.1"):
+        return True
+    if u.scheme != "https":
+        return False
+    # Página servida pelo próprio Render (mesma origem) ou reserva Netlify.
+    mesmo_host = host == (request.host or "").split(":")[0].lower()
+    return mesmo_host or host.endswith(".netlify.app")
 
 _criacao_pagamento = {}
 def _limite_criacao_ok():
@@ -346,8 +353,10 @@ def salvar_config(dados):
     return config_atual(), None
 
 def _cors(resp):
-    origem = request.headers.get("Origin", "")
-    if origem.endswith(".netlify.app"):
+    origem = request.headers.get("Origin", "").rstrip("/")
+    host = (urlparse(origem).hostname or "").lower() if origem else ""
+    mesmo_host = bool(host) and host == (request.host or "").split(":")[0].lower()
+    if mesmo_host or host.endswith(".netlify.app"):
         resp.headers["Access-Control-Allow-Origin"] = origem
         resp.headers["Vary"] = "Origin"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Order-Token"
@@ -921,7 +930,7 @@ def criar_checkout():
             preco = preco_atual()
             pedido = registrar_pedido_pendente(nome, email, preco=preco)
             base = os.environ.get("PUBLIC_BASE_URL", request.host_url.rstrip("/"))
-            sucesso = os.environ.get("SUCCESS_URL", "https://pernas-leves-beleza-da-aurora.netlify.app/obrigado.html")
+            sucesso = os.environ.get("SUCCESS_URL", base + "/obrigado.html")
             payload = {
                 "items": [{"title": "E-book Pernas Leves — Beleza da Aurora", "quantity": 1, "currency_id": "BRL", "unit_price": preco}],
                 "payer": {"name": nome, "email": email},
@@ -941,13 +950,7 @@ def criar_checkout():
                 resp = jsonify({"ok": False, "erro": "Não foi possível abrir o pagamento. Tente novamente."}); resp.status_code = 502
             else:
                 resp = jsonify({"ok": True, "checkout_url": url, "price_brl": preco})
-    origem = request.headers.get("Origin", "")
-    if origem.endswith(".netlify.app"):
-        resp.headers["Access-Control-Allow-Origin"] = origem
-        resp.headers["Vary"] = "Origin"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-    return resp
+    return _cors(resp)
 
 @app.route("/preco", methods=["GET", "OPTIONS"])
 def preco_publico():
@@ -1025,13 +1028,7 @@ def pedido_pendente():
         else:
             registrar_pedido_pendente(nome, email)
             resp = jsonify({"ok": True})
-    origem = request.headers.get("Origin", "")
-    if origem.endswith(".netlify.app") or origem in ("https://pernas-leves-beleza-da-aurora.netlify.app",):
-        resp.headers["Access-Control-Allow-Origin"] = origem
-        resp.headers["Vary"] = "Origin"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-    return resp
+    return _cors(resp)
 
 @app.route("/verificar", methods=["GET", "POST"])
 def verificar_agora():
@@ -1062,9 +1059,36 @@ def webhook_mercado_pago():
     return jsonify({"ok": enviado, "payment_id": payment_id}), 200
 
 
+# --- Página servida pelo próprio Render (sem créditos Netlify) ---
+# Whitelist fixa: só estes dois HTML. O PDF do e-book nunca é servido
+# por rota pública — continua só no anexo do e-mail após pagamento.
+_PAGINAS = {"index": "index.html", "obrigado": "obrigado.html"}
+
+def _servir_pagina(nome):
+    arquivo = Path(__file__).parent / _PAGINAS[nome]
+    if not arquivo.exists():
+        return jsonify({"ok": False, "erro": "Página não publicada neste serviço."}), 404
+    resp = send_file(arquivo, mimetype="text/html; charset=utf-8")
+    # HTML sempre revalidado: config/preço já vêm de /config, e uma nova
+    # versão da página entra no próximo deploy sem cache preso.
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return resp
+
+@app.route("/", methods=["GET"])
+@app.route("/index.html", methods=["GET"])
+def pagina_inicial():
+    """Presell + checkout Pix/cartão + admin oculto (?admin=1)."""
+    return _servir_pagina("index")
+
+@app.route("/obrigado.html", methods=["GET"])
+def pagina_obrigado():
+    return _servir_pagina("obrigado")
+
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "servico": "pernas-leves-webhook", "versao": "v8", "price_brl": preco_atual()}), 200
+    return jsonify({"ok": True, "servico": "pernas-leves-webhook", "versao": "v8", "pagina": "render", "price_brl": preco_atual()}), 200
 
 
 if __name__ == "__main__":
