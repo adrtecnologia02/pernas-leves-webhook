@@ -725,9 +725,13 @@ def _preparar_pedido(comprador, metodo, client_request_id):
     """Reaproveita tentativa idempotente ou cria pedido + token de status.
     CPF nunca é guardado; token de status só como hash."""
     existente = buscar_pedido_por_cliente(client_request_id)
+    if existente and (existente.get("email") != comprador["email"] or existente.get("metodo") != metodo):
+        # ID reaproveitado após corrigir e-mail/método não pode prender a
+        # compradora: trata como nova tentativa (a antiga fica pendente e
+        # expira), em vez de devolver "Tentativa inválida".
+        client_request_id = str(uuid.uuid4())
+        existente = None
     if existente:
-        if existente.get("email") != comprador["email"] or existente.get("metodo") != metodo:
-            return None, None, "Tentativa inválida. Recarregue a página e tente novamente."
         token = secrets.token_urlsafe(32)
         existente = atualizar_pedido(existente["id"], status_token_hash=_hash_token(token)) or existente
         return existente, token, None
@@ -915,9 +919,14 @@ def pagamento_status():
 
 @app.route("/criar-checkout", methods=["POST", "OPTIONS"])
 def criar_checkout():
-    """Cria preferência MP com external_reference = pedido; casamento exato."""
+    """Checkout original MP: preferência com external_reference = pedido;
+    casamento exato na entrega. Pix/cartão até 3x acontecem no MP."""
     if request.method == "OPTIONS":
         resp = jsonify({"ok": True})
+    elif not _origem_permitida():
+        resp = jsonify({"ok": False, "erro": "Origem não permitida."}); resp.status_code = 403
+    elif not _limite_criacao_ok():
+        resp = jsonify({"ok": False, "erro": "Muitas tentativas. Aguarde alguns minutos."}); resp.status_code = 429
     else:
         dados = request.get_json(silent=True) or {}
         nome = str(dados.get("nome") or "").strip()[:120]
@@ -936,7 +945,8 @@ def criar_checkout():
                 "payer": {"name": nome, "email": email},
                 "external_reference": pedido["id"],
                 "notification_url": base + "/webhook/mercado-pago",
-                "back_urls": {"success": sucesso, "pending": sucesso, "failure": sucesso},
+                "payment_methods": {"installments": 3, "default_installments": 1},
+                "back_urls": {"success": sucesso, "pending": sucesso, "failure": base + "/"},
                 "auto_return": "approved",
             }
             try:

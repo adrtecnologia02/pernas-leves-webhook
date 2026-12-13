@@ -180,119 +180,38 @@ footer{text-align:center;font-size:13px;color:var(--soft);padding:20px 0 10px}
 <div id="checkout-modal" hidden role="dialog" aria-modal="true" aria-labelledby="checkout-titulo">
 <div id="checkout-box">
 <h2 id="checkout-titulo" style="margin:0 0 8px">Finalizar compra — <span data-ebook-price>R$27</span></h2>
-<p>Pagamento nesta página, pelo Mercado Pago. Depois da aprovação, o PDF é enviado para o seu e-mail.</p>
+<p>Preencha nome e e-mail. Você será levada ao checkout original do Mercado Pago para pagar no Pix ou cartão em até 3x. Depois da aprovação, o PDF é enviado para o seu e-mail.</p>
 <form id="checkout-form" novalidate>
 <label>Nome completo<input required name="nome" autocomplete="name" placeholder="Seu nome completo"></label>
 <label>E-mail para receber o e-book<input required type="email" name="email" autocomplete="email" placeholder="voce@exemplo.com"></label>
-<label>CPF<input required name="cpf" autocomplete="off" inputmode="numeric" maxlength="14" placeholder="000.000.000-00"></label>
-<div class="metodos" role="tablist" aria-label="Forma de pagamento">
-<button type="button" id="metodo-pix" role="tab" aria-selected="true">Pix na hora</button>
-<button type="button" id="metodo-cartao" role="tab" aria-selected="false">Cartão até 3x</button>
-</div>
-<div id="pix-painel">
-<button id="pix-gerar" class="btn-pagar" type="submit">Gerar Pix — <span data-ebook-price>R$27</span></button>
-<div id="pix-area" hidden>
-<img id="pix-qr" alt="QR Code Pix para pagar o e-book Pernas Leves">
-<label style="text-align:left">Pix copia e cola<input id="pix-copia" readonly></label>
-<button type="button" id="pix-copiar" class="btn-pagar">Copiar código Pix</button>
-<p id="pix-expira" class="note"></p>
-</div>
-</div>
-<div id="cartao-painel" hidden>
-<p>Cartão de crédito em 1, 2 ou 3 vezes. As parcelas e eventuais juros são mostrados pelo Mercado Pago antes da confirmação. Os dados do cartão são tokenizados pelo Mercado Pago e não passam pelo nosso servidor.</p>
-<button type="button" id="cartao-continuar" class="btn-pagar">Continuar para o cartão</button>
-<div id="cardPaymentBrick_container" style="margin-top:14px"></div>
-<button type="button" id="cartao-alterar" class="btn-fechar" hidden>Alterar nome, e-mail ou CPF</button>
-</div>
-<div id="pagamento-status" class="status-pagamento" hidden role="status"></div>
+<button id="checkout-continuar" class="btn-pagar" type="submit">Continuar para o Mercado Pago — <span data-ebook-price>R$27</span></button>
 <p id="checkout-erro" role="alert" style="color:#b00020;min-height:20px"></p>
 <button type="button" id="checkout-cancelar" class="btn-fechar">Fechar</button>
-<small>Pix ou cartão processado pelo Mercado Pago, sem sair desta página. Confira o e-mail: é para ele que o e-book será enviado.</small>
+<small>Pix ou cartão processado no checkout do Mercado Pago. Confira o e-mail: é para ele que o e-book será enviado.</small>
 </form>
 </div></div>
-<script src="https://sdk.mercadopago.com/js/v2"></script>
 <script>
 (function(){
  var API=(location.hostname.endsWith('.onrender.com')||location.hostname==='localhost'||location.hostname==='127.0.0.1')?'':'https://pernas-leves-webhook.onrender.com';
  var modal=document.getElementById('checkout-modal'),form=document.getElementById('checkout-form'),erro=document.getElementById('checkout-erro');
- var statusBox=document.getElementById('pagamento-status'),pixArea=document.getElementById('pix-area');
- var metodo='pix',pedidoAtual=null,pollTimer=null,brickController=null,configPromise=null;
- var tentativaPix=novoId(),tentativaCartao=novoId();
- function novoId(){return (window.crypto&&crypto.randomUUID)?crypto.randomUUID():'tentativa-'+Date.now()+'-'+Math.random().toString(16).slice(2);}
  function fmt(v){return 'R$'+Number(v).toFixed(2).replace('.',',');}
- function cpfDigitos(){return form.cpf.value.replace(/\D/g,'');}
- function cpfValido(cpf){if(cpf.length!==11||/^(\d)\1+$/.test(cpf))return false;for(var t=9;t<=10;t++){var soma=0;for(var i=0;i<t;i++)soma+=Number(cpf[i])*(t+1-i);var v=(soma*10)%11;if(v===10)v=0;if(v!==Number(cpf[t]))return false;}return true;}
- function comprador(){return{nome:form.nome.value.trim(),email:form.email.value.trim().toLowerCase(),cpf:cpfDigitos()};}
- function validar(){var c=comprador();if(c.nome.length<3)return'Informe seu nome completo.';if(!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(c.email))return'Informe um e-mail válido.';if(!cpfValido(c.cpf))return'Informe um CPF válido.';return'';}
- function mostrarStatus(texto){statusBox.hidden=false;statusBox.textContent=texto;}
- function pararPolling(){if(pollTimer){clearInterval(pollTimer);pollTimer=null;}}
- function registrarCompra(d){try{var chave='purchase-'+d.pedido_id;if(sessionStorage.getItem(chave))return;sessionStorage.setItem(chave,'1');}catch(e){}
-  if(window.fbq)fbq('track','Purchase',{content_name:'Pernas Leves Ebook',content_ids:['pernas-leves-ebook'],content_type:'product',value:Number(d.price_brl||window.__precoEbook||27),currency:'BRL',order_id:d.pedido_id});}
- function tratarStatus(d){
-  if(d.status==='aprovado'){pararPolling();registrarCompra(d);
-   var extra=d.installments?(' Pagamento em '+d.installments+'x'+(d.installment_amount?(' de '+fmt(d.installment_amount)):'')+(d.total_paid_amount?(' — total '+fmt(d.total_paid_amount)):'')+'.'):'';
-   mostrarStatus('Pagamento aprovado!'+extra+' O e-book foi enviado para '+(d.email_mascarado||'seu e-mail')+'. Confira também spam/promoções.');return true;}
-  if(d.status==='recusado'){pararPolling();tentativaCartao=novoId();mostrarStatus('Pagamento não aprovado. Confira os dados, tente outro cartão ou pague no Pix.');return true;}
-  if(d.status==='expirado'){pararPolling();tentativaPix=novoId();pixArea.hidden=true;var b=document.getElementById('pix-gerar');b.disabled=false;b.textContent='Gerar novo Pix';mostrarStatus('Este Pix expirou ou foi cancelado. Gere um novo Pix.');return true;}
-  mostrarStatus(d.metodo==='pix'?'Aguardando pagamento Pix… assim que aprovar, enviamos o e-book para seu e-mail.':'Pagamento em análise… avisaremos nesta tela quando aprovar.');
-  return false;}
- function iniciarPolling(){pararPolling();var tentativas=0;
-  pollTimer=setInterval(async function(){if(!pedidoAtual)return;tentativas++;if(tentativas>450){pararPolling();return;}
-   try{var r=await fetch(API+'/pagamento-status',{method:'POST',headers:{'Content-Type':'application/json','X-Order-Token':pedidoAtual.token_status},body:JSON.stringify({pedido_id:pedidoAtual.pedido_id})});
-    var d=await r.json().catch(function(){return{};});if(r.ok&&d.ok)tratarStatus(d);}catch(e){}},4000);}
- async function postJson(caminho,dados){var r=await fetch(API+caminho,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(dados)});
-  var d=await r.json().catch(function(){return{};});if(!r.ok||!d.ok)throw new Error(d.erro||'Não foi possível processar. Tente novamente.');return d;}
- function selecionarMetodo(novo){metodo=novo;erro.textContent='';
-  document.getElementById('metodo-pix').setAttribute('aria-selected',novo==='pix'?'true':'false');
-  document.getElementById('metodo-cartao').setAttribute('aria-selected',novo==='cartao'?'true':'false');
-  document.getElementById('pix-painel').hidden=novo!=='pix';
-  document.getElementById('cartao-painel').hidden=novo!=='cartao';}
- document.getElementById('metodo-pix').onclick=function(){selecionarMetodo('pix');};
- document.getElementById('metodo-cartao').onclick=function(){selecionarMetodo('cartao');};
- form.cpf.addEventListener('input',function(){var v=cpfDigitos().slice(0,11);form.cpf.value=v.replace(/(\d{3})(\d)/,'$1.$2').replace(/(\d{3})(\d)/,'$1.$2').replace(/(\d{3})(\d{1,2})$/,'$1-$2');});
  document.querySelectorAll('a[data-cta]').forEach(function(a){a.addEventListener('click',function(ev){ev.preventDefault();modal.hidden=false;form.nome.focus();
   if(window.fbq){fbq('track','Lead',{content_name:'Pernas Leves Ebook Presell',value:(window.__precoEbook||27),currency:'BRL'});fbq('trackCustom','PresellCTAClick',{product:'pernas-leves-ebook',cta:a.getAttribute('data-cta')});}});});
- document.getElementById('checkout-cancelar').onclick=function(){modal.hidden=true;pararPolling();};
- form.addEventListener('submit',async function(ev){ev.preventDefault();if(metodo!=='pix')return;erro.textContent='';
-  var problema=validar();if(problema){erro.textContent=problema;return;}
-  var btn=document.getElementById('pix-gerar');btn.disabled=true;btn.textContent='Gerando Pix…';
-  try{var c=comprador();c.client_request_id=tentativaPix;var d=await postJson('/criar-pix',c);pedidoAtual=d;
-   if(d.pix&&d.pix.qr_code){pixArea.hidden=false;document.getElementById('pix-copia').value=d.pix.qr_code;
-    var img=document.getElementById('pix-qr');if(d.pix.qr_code_base64){img.src='data:image/png;base64,'+d.pix.qr_code_base64;img.hidden=false;}else img.hidden=true;
-    document.getElementById('pix-expira').textContent=d.pix.expira_em?('Válido até '+new Date(d.pix.expira_em).toLocaleString('pt-BR')+'.'):'';
-    btn.textContent='Pix gerado — pague pelo QR Code ou copia e cola';}
-   if(!tratarStatus(d))iniciarPolling();
-  }catch(e){erro.textContent=e.message||'Não foi possível gerar o Pix.';btn.disabled=false;btn.innerHTML='Gerar Pix — <span data-ebook-price>'+fmt(window.__precoEbook||27)+'</span>';}});
- document.getElementById('pix-copiar').onclick=async function(){var campo=document.getElementById('pix-copia');campo.select();
-  try{await navigator.clipboard.writeText(campo.value);this.textContent='Código Pix copiado';}
-  catch(e){document.execCommand('copy');this.textContent='Código Pix copiado';}};
- function carregarConfig(){if(window.__configEbook)return Promise.resolve(window.__configEbook);
-  if(!configPromise)configPromise=fetch(API+'/config').then(function(r){return r.json();}).then(function(d){return d&&d.config;}).catch(function(){return null;});
-  return configPromise;}
- async function renderizarCartao(){erro.textContent='';var problema=validar();if(problema){erro.textContent=problema;return;}
-  var cfg=await carregarConfig();var chave=cfg&&cfg.mp_public_key;
-  if(!chave){erro.textContent='Cartão aguardando configuração da Public Key do Mercado Pago. O Pix já funciona nesta página.';return;}
-  if(!window.MercadoPago){erro.textContent='Não foi possível carregar o Mercado Pago. Tente Pix ou recarregue a página.';return;}
-  var c=comprador();['nome','email','cpf'].forEach(function(k){form[k].readOnly=true;});
-  document.getElementById('cartao-continuar').hidden=true;document.getElementById('cartao-alterar').hidden=false;
-  if(brickController&&brickController.unmount)await brickController.unmount();
-  var mp=new MercadoPago(chave,{locale:'pt-BR'});var bricks=mp.bricks();
-  brickController=await bricks.create('cardPayment','cardPaymentBrick_container',{
-   initialization:{amount:Number((cfg&&cfg.price_brl)||window.__precoEbook||27),payer:{email:c.email,identification:{type:'CPF',number:c.cpf}}},
-   customization:{paymentMethods:{minInstallments:1,maxInstallments:3,types:{excluded:['debit_card','prepaid_card']}},visual:{hideFormTitle:true}},
-   callbacks:{
-    onReady:function(){mostrarStatus('Escolha 1, 2 ou 3 parcelas. Juros, se houver, aparecem no Mercado Pago antes de confirmar.');},
-    onSubmit:function(formData){return new Promise(function(resolve,reject){
-      var dados={nome:c.nome,email:c.email,cpf:c.cpf,client_request_id:tentativaCartao,
-       token:formData.token,payment_method_id:formData.payment_method_id,issuer_id:formData.issuer_id,installments:formData.installments};
-      postJson('/criar-cartao',dados).then(function(d){pedidoAtual=d;if(!tratarStatus(d))iniciarPolling();resolve();})
-       .catch(function(e){erro.textContent=e.message||'Não foi possível processar o cartão.';tentativaCartao=novoId();reject(e);});});},
-    onError:function(e){erro.textContent='Confira os dados do cartão e tente novamente.';}
-   }});}
- document.getElementById('cartao-continuar').onclick=function(){renderizarCartao().catch(function(){erro.textContent='Não foi possível abrir o cartão. Tente Pix ou recarregue a página.';});};
- document.getElementById('cartao-alterar').onclick=async function(){if(brickController&&brickController.unmount)await brickController.unmount();brickController=null;
-  document.getElementById('cardPaymentBrick_container').innerHTML='';['nome','email','cpf'].forEach(function(k){form[k].readOnly=false;});
-  document.getElementById('cartao-continuar').hidden=false;this.hidden=true;tentativaCartao=novoId();};
+ document.getElementById('checkout-cancelar').onclick=function(){modal.hidden=true;};
+ form.addEventListener('submit',async function(ev){ev.preventDefault();erro.textContent='';
+  var nome=form.nome.value.trim(),email=form.email.value.trim().toLowerCase();
+  if(nome.length<3){erro.textContent='Informe seu nome completo.';return;}
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)){erro.textContent='Informe um e-mail válido.';return;}
+  var btn=document.getElementById('checkout-continuar');btn.disabled=true;btn.textContent='Abrindo o Mercado Pago…';
+  try{
+   var r=await fetch(API+'/criar-checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({nome:nome,email:email})});
+   var d=await r.json().catch(function(){return{};});
+   if(!r.ok||!d.ok||!d.checkout_url)throw new Error(d.erro||'Não foi possível abrir o pagamento. Tente novamente.');
+   var u=new URL(d.checkout_url);
+   if(u.protocol!=='https:'||!(u.hostname.endsWith('mercadopago.com.br')||u.hostname.endsWith('mercadolivre.com.br')||u.hostname.endsWith('mercadopago.com')))throw new Error('Link de pagamento inválido. Tente novamente.');
+   if(window.fbq)fbq('track','InitiateCheckout',{content_name:'Pernas Leves Ebook',content_ids:['pernas-leves-ebook'],content_type:'product',value:Number(d.price_brl||window.__precoEbook||27),currency:'BRL'});
+   location.assign(u.href);
+  }catch(e){erro.textContent=e.message||'Não foi possível abrir o pagamento.';btn.disabled=false;btn.innerHTML='Continuar para o Mercado Pago — <span data-ebook-price>'+fmt(window.__precoEbook||27)+'</span>';}});
 })();
 </script>
 
