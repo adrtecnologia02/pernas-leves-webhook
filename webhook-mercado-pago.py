@@ -116,8 +116,53 @@ def verificar_pagamento(payment_id: str):
     return r.json()
 
 
+def enviar_ebook_via_sendgrid(destinatario: str, nome: str = "") -> bool:
+    """Envia o PDF via API do SendGrid (HTTPS), que o Render aceita."""
+    import base64
+
+    api_key = os.environ.get("SENDGRID_API_KEY", "")
+    pdf = Path(EBOOK_PATH)
+    if not api_key or not pdf.exists():
+        return False
+    saudacao = f"Olá, {nome}! " if nome else "Olá! "
+    corpo = (
+        f"{saudacao}Obrigada pela sua compra!\n\n"
+        "Seu e-book Pernas Leves — Guia prático para pernas pesadas, inchadas e varizes está em anexo, em PDF.\n\n"
+        "Comece pela rotina de 7 dias, na página 19, e siga no seu ritmo.\n\n"
+        "Dúvidas? Fale no WhatsApp da Beleza da Aurora.\n\n"
+        "Beleza da Aurora — Pernas bonitas, cuidado com a pele, dicas.\n\n"
+        "Aviso: este é um material educativo. Não substitui consulta médica.\n"
+    )
+    payload = {
+        "personalizations": [{"to": [{"email": destinatario}]}],
+        "from": {"email": FROM_EMAIL, "name": FROM_NAME},
+        "subject": "Seu e-book Pernas Leves — Beleza da Aurora",
+        "content": [{"type": "text/plain", "value": corpo}],
+        "attachments": [
+            {
+                "content": base64.b64encode(pdf.read_bytes()).decode(),
+                "filename": "pernas-leves-ebook.pdf",
+                "type": "application/pdf",
+                "disposition": "attachment",
+            }
+        ],
+    }
+    r = requests.post(
+        "https://api.sendgrid.com/v3/mail/send",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json=payload,
+        timeout=20,
+    )
+    if r.status_code not in (200, 202):
+        app.logger.error("SendGrid devolveu %s: %s", r.status_code, r.text[:300])
+        return False
+    return True
+
+
 def enviar_ebook(destinatario: str, nome: str = "") -> bool:
     """Envia o PDF do e-book por e-mail. Devolve True se enviou."""
+    if os.environ.get("SENDGRID_API_KEY"):
+        return enviar_ebook_via_sendgrid(destinatario, nome)
     pdf = Path(EBOOK_PATH)
     if not pdf.exists():
         app.logger.error("PDF do e-book não encontrado em %s", pdf)
