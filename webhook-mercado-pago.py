@@ -45,6 +45,7 @@ from pathlib import Path
 
 import requests
 from flask import Flask, jsonify, request, send_file
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 # IDs de pagamentos já entregues, para não enviar o e-book 2 vezes.
 SENT_FILE = Path(os.environ.get("SENT_FILE", "/tmp/pernas-leves-enviados.json"))
@@ -216,6 +217,9 @@ def concluir_pedido_pendente(payment_id, sucesso):
         _salvar_pendentes(pedidos)
 
 app = Flask(__name__)
+# Render termina TLS no proxy: sem isto request.host_url sai http:// e o
+# Mercado Pago rejeita back_urls/notification_url/auto_return.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # --- Configuração: tudo por variável de ambiente, nada fixo no código ---
 MP_ACCESS_TOKEN = os.environ.get("MP_ACCESS_TOKEN", "")  # Access Token do Mercado Pago (Robson)
@@ -917,6 +921,37 @@ def pagamento_status():
     ) or pedido
     return _cors(jsonify(_resumo_pagamento(pedido, pagamento)))
 
+def _base_publica():
+    """Base HTTPS pública. PUBLIC_BASE_URL manda; senão host da requisição
+    forçando https fora de localhost (proxy do Render)."""
+    base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if base:
+        u = urlparse(base)
+        if u.scheme == "http" and (u.hostname or "") not in ("localhost", "127.0.0.1"):
+            base = "https://" + base[len("http://"):]
+        return base
+    host = (request.host or "").split(":")[0].lower()
+    esquema = "http" if host in ("localhost", "127.0.0.1") else "https"
+    return f"{esquema}://{request.host}"
+
+def _url_sucesso(base):
+    """SUCCESS_URL só se for HTTPS válida; senão página Render local.
+    Valor antigo/inválido no ambiente não pode derrubar o checkout."""
+    sucesso = os.environ.get("SUCCESS_URL", "").strip()
+    u = urlparse(sucesso)
+    if u.scheme == "https" and u.hostname:
+        return sucesso
+    if sucesso:
+        app.logger.warning("SUCCESS_URL inválida ignorada; usando /obrigado.html")
+    return base + "/obrigado.html"
+
+def _post_preferencia_mp(payload):
+    return requests.post(
+        "https://api.mercadopago.com/checkout/preferences",
+        headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}",
+                 "Content-Type": "application/json"},
+        json=payload, timeout=20)
+
 @app.route("/criar-checkout", methods=["POST", "OPTIONS"])
 def criar_checkout():
     """Checkout original MP: preferência com external_reference = pedido;
@@ -929,36 +964,61 @@ def criar_checkout():
         resp = jsonify({"ok": False, "erro": "Muitas tentativas. Aguarde alguns minutos."}); resp.status_code = 429
     else:
         dados = request.get_json(silent=True) or {}
-        nome = str(dados.get("nome") or "").strip()[:120]
+        nome = " ".join(str(dados.get("nome") or "").split())[:120]
         email = str(dados.get("email") or "").strip().lower()
-        if not nome or not email_valido(email):
+        if len(nome) < 3 or not email_valido(email):
             resp = jsonify({"ok": False, "erro": "Informe nome e e-mail válidos."}); resp.status_code = 400
         elif not MP_ACCESS_TOKEN:
             resp = jsonify({"ok": False, "erro": "Checkout indisponível no momento."}); resp.status_code = 503
         else:
             preco = preco_atual()
             pedido = registrar_pedido_pendente(nome, email, preco=preco)
-            base = os.environ.get("PUBLIC_BASE_URL", request.host_url.rstrip("/"))
-            sucesso = os.environ.get("SUCCESS_URL", base + "/obrigado.html")
-            payload = {
-                "items": [{"title": "E-book Pernas Leves — Beleza da Aurora", "quantity": 1, "currency_id": "BRL", "unit_price": preco}],
-                "payer": {"name": nome, "email": email},
+            base = _base_publica()
+            sucesso = _url_sucesso(base)
+            partes = nome.split()
+            comum = {
+                "items": [{"id": "pernas-leves-ebook",
+                           "title": "E-book Pernas Leves — Beleza da Aurora",
+                           "quantity": 1, "currency_id": "BRL",
+                           "unit_price": preco}],
+                "payer": {"name": partes[0],
+                          "surname": " ".join(partes[1:]) or partes[0],
+                          "email": email},
                 "external_reference": pedido["id"],
                 "notification_url": base + "/webhook/mercado-pago",
-                "payment_methods": {"installments": 3, "default_installments": 1},
-                "back_urls": {"success": sucesso, "pending": sucesso, "failure": base + "/"},
-                "auto_return": "approved",
+                "back_urls": {"success": sucesso, "pending": sucesso,
+                              "failure": base + "/"},
             }
-            try:
-                r = requests.post("https://api.mercadopago.com/checkout/preferences", headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}", "Content-Type": "application/json"}, json=payload, timeout=20)
-                dados_mp = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-            except Exception:
-                dados_mp, r = {}, None
-            url = dados_mp.get("init_point") or dados_mp.get("sandbox_init_point")
+            completo = {**comum,
+                        "payment_methods": {"installments": 3,
+                                            "default_installments": 1},
+                        "auto_return": "approved"}
+            url = None
+            # Completo primeiro; se o MP rejeitar algum campo opcional,
+            # tenta o essencial em vez de prender a compradora no erro.
+            for tentativa, payload in enumerate((completo, comum), 1):
+                try:
+                    r = _post_preferencia_mp(payload)
+                    dados_mp = _json_resposta(r)
+                except Exception:
+                    app.logger.exception("Falha de rede ao criar preferência MP")
+                    break
+                url = dados_mp.get("init_point") or dados_mp.get("sandbox_init_point")
+                if url and r.status_code in (200, 201):
+                    break
+                causas = [c.get("code") for c in (dados_mp.get("cause") or [])
+                          if isinstance(c, dict)]
+                app.logger.error(
+                    "MP não criou preferência (tentativa %s): status=%s "
+                    "erro=%s causas=%s", tentativa, r.status_code,
+                    dados_mp.get("message") or dados_mp.get("error"), causas)
+                url = None
+                if r.status_code in (401, 403):
+                    break  # token/permissão: repetir não resolve
             if not url:
-                app.logger.error("Mercado Pago não criou preferência: status=%s", getattr(r, "status_code", "erro"))
                 resp = jsonify({"ok": False, "erro": "Não foi possível abrir o pagamento. Tente novamente."}); resp.status_code = 502
             else:
+                atualizar_pedido(pedido["id"], checkout_criado=True)
                 resp = jsonify({"ok": True, "checkout_url": url, "price_brl": preco})
     return _cors(resp)
 
@@ -1098,7 +1158,7 @@ def pagina_obrigado():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "servico": "pernas-leves-webhook", "versao": "v8", "pagina": "render", "price_brl": preco_atual()}), 200
+    return jsonify({"ok": True, "servico": "pernas-leves-webhook", "versao": "v9", "pagina": "render", "price_brl": preco_atual()}), 200
 
 
 if __name__ == "__main__":
