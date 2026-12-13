@@ -26,12 +26,15 @@ Para rodar:
 """
 
 import hashlib
+import re
 import hmac
 import json
 import os
 import smtplib
 import ssl
 import threading
+import uuid
+from datetime import datetime, timedelta, timezone
 import time
 from email.message import EmailMessage
 from pathlib import Path
@@ -55,6 +58,82 @@ def _marcar_enviado(payment_id):
         SENT_FILE.write_text(json.dumps(sorted(_enviados)))
     except Exception:
         pass
+
+PENDING_FILE = Path(os.environ.get("PENDING_ORDERS_FILE", "/tmp/pernas-leves-pedidos-pendentes.json"))
+_pending_lock = threading.Lock()
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+def email_valido(email):
+    return bool(email and len(email) <= 254 and EMAIL_RE.match(email.strip()))
+
+def _ler_pendentes():
+    try:
+        dados = json.loads(PENDING_FILE.read_text()) if PENDING_FILE.exists() else []
+        return dados if isinstance(dados, list) else []
+    except Exception:
+        return []
+
+def _salvar_pendentes(pedidos):
+    PENDING_FILE.write_text(json.dumps(pedidos))
+
+def _parse_data(valor):
+    try:
+        return datetime.fromisoformat(str(valor).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def registrar_pedido_pendente(nome, email, pedido_id=None):
+    agora = datetime.now(timezone.utc)
+    pedido = {"id": pedido_id or str(uuid.uuid4()), "nome": nome, "email": email, "criado_em": agora.isoformat(), "status": "pendente"}
+    with _pending_lock:
+        pedidos = [x for x in _ler_pendentes() if (_parse_data(x.get("criado_em")) or agora) > agora - timedelta(days=2)]
+        pedidos.append(pedido)
+        _salvar_pendentes(pedidos)
+    return pedido
+
+def reivindicar_pedido_pendente(pagamento):
+    """Casa sem ambiguidade: um único pedido pendente criado antes do pagamento
+    (tolerância de 5 min) e nas últimas 24h. Se houver 2+, não adivinha."""
+    criado = _parse_data(pagamento.get("date_created")) or datetime.now(timezone.utc)
+    if criado.tzinfo is None:
+        criado = criado.replace(tzinfo=timezone.utc)
+    with _pending_lock:
+        pedidos = _ler_pendentes()
+        referencia = str(pagamento.get("external_reference") or "")
+        if referencia:
+            for pedido in pedidos:
+                if pedido.get("id") == referencia and pedido.get("status") == "pendente" and email_valido(pedido.get("email", "")):
+                    pedido["status"] = "reivindicado"
+                    pedido["payment_id"] = str(pagamento.get("id") or "")
+                    _salvar_pendentes(pedidos)
+                    return dict(pedido)
+            app.logger.error("external_reference sem pedido pendente correspondente")
+            return None
+        candidatos = []
+        for pedido in pedidos:
+            if pedido.get("status") != "pendente" or not email_valido(pedido.get("email", "")):
+                continue
+            quando = _parse_data(pedido.get("criado_em"))
+            if quando and criado - timedelta(hours=24) <= quando <= criado + timedelta(minutes=5):
+                candidatos.append(pedido)
+        if len(candidatos) != 1:
+            if candidatos:
+                app.logger.error("Casamento ambíguo: %s pedidos pendentes para pagamento %s; envio retido", len(candidatos), pagamento.get("id"))
+            return None
+        candidatos[0]["status"] = "reivindicado"
+        candidatos[0]["payment_id"] = str(pagamento.get("id") or "")
+        _salvar_pendentes(pedidos)
+        return dict(candidatos[0])
+
+def concluir_pedido_pendente(payment_id, sucesso):
+    with _pending_lock:
+        pedidos = _ler_pendentes()
+        for pedido in pedidos:
+            if pedido.get("payment_id") == str(payment_id) and pedido.get("status") == "reivindicado":
+                pedido["status"] = "entregue" if sucesso else "pendente"
+                if not sucesso:
+                    pedido.pop("payment_id", None)
+        _salvar_pendentes(pedidos)
 
 app = Flask(__name__)
 
@@ -120,6 +199,9 @@ def enviar_ebook_via_sendgrid(destinatario: str, nome: str = "") -> bool:
     """Envia o PDF via API do SendGrid (HTTPS), que o Render aceita."""
     import base64
 
+    if not email_valido(destinatario):
+        app.logger.error("E-mail inválido; SendGrid não chamado")
+        return False
     api_key = os.environ.get("SENDGRID_API_KEY", "")
     pdf = Path(EBOOK_PATH)
     if not api_key or not pdf.exists():
@@ -161,6 +243,9 @@ def enviar_ebook_via_sendgrid(destinatario: str, nome: str = "") -> bool:
 
 def enviar_ebook(destinatario: str, nome: str = "") -> bool:
     """Envia o PDF do e-book por e-mail. Devolve True se enviou."""
+    if not email_valido(destinatario):
+        app.logger.error("E-mail inválido; envio não tentado")
+        return False
     if os.environ.get("SENDGRID_API_KEY"):
         return enviar_ebook_via_sendgrid(destinatario, nome)
     pdf = Path(EBOOK_PATH)
@@ -230,12 +315,19 @@ def processar_pagamento(pagamento):
     if valor < EBOOK_PRICE_BRL:
         app.logger.error("Valor %s abaixo de R$%s no pagamento %s", valor, EBOOK_PRICE_BRL, payment_id)
         return False
-    if not email:
-        app.logger.error("Pagamento %s aprovado sem e-mail do pagador", payment_id)
-        return False
-    if enviar_ebook(email, nome):
+    pedido = None
+    if not email_valido(email):
+        pedido = reivindicar_pedido_pendente(pagamento)
+        if not pedido:
+            app.logger.error("Pagamento %s aprovado sem e-mail válido e sem pedido pendente único", payment_id)
+            return False
+        email, nome = pedido["email"], pedido.get("nome", nome)
+    sucesso = enviar_ebook(email, nome)
+    if pedido:
+        concluir_pedido_pendente(payment_id, sucesso)
+    if sucesso:
         _marcar_enviado(payment_id)
-        app.logger.info("E-book enviado para %s (pagamento %s)", email, payment_id)
+        app.logger.info("E-book enviado (pagamento %s)", payment_id)
         return True
     return False
 
@@ -279,6 +371,73 @@ def _loop_verificacao():
 
 threading.Thread(target=_loop_verificacao, daemon=True).start()
 
+
+@app.route("/criar-checkout", methods=["POST", "OPTIONS"])
+def criar_checkout():
+    """Cria preferência MP com external_reference = pedido; casamento exato."""
+    if request.method == "OPTIONS":
+        resp = jsonify({"ok": True})
+    else:
+        dados = request.get_json(silent=True) or {}
+        nome = str(dados.get("nome") or "").strip()[:120]
+        email = str(dados.get("email") or "").strip().lower()
+        if not nome or not email_valido(email):
+            resp = jsonify({"ok": False, "erro": "Informe nome e e-mail válidos."}); resp.status_code = 400
+        elif not MP_ACCESS_TOKEN:
+            resp = jsonify({"ok": False, "erro": "Checkout indisponível no momento."}); resp.status_code = 503
+        else:
+            pedido = registrar_pedido_pendente(nome, email)
+            base = os.environ.get("PUBLIC_BASE_URL", request.host_url.rstrip("/"))
+            sucesso = os.environ.get("SUCCESS_URL", "https://pernas-leves-beleza-da-aurora.netlify.app/obrigado.html")
+            payload = {
+                "items": [{"title": "E-book Pernas Leves — Beleza da Aurora", "quantity": 1, "currency_id": "BRL", "unit_price": EBOOK_PRICE_BRL}],
+                "payer": {"name": nome, "email": email},
+                "external_reference": pedido["id"],
+                "notification_url": base + "/webhook/mercado-pago",
+                "back_urls": {"success": sucesso, "pending": sucesso, "failure": sucesso},
+                "auto_return": "approved",
+            }
+            try:
+                r = requests.post("https://api.mercadopago.com/checkout/preferences", headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}", "Content-Type": "application/json"}, json=payload, timeout=20)
+                dados_mp = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+            except Exception:
+                dados_mp, r = {}, None
+            url = dados_mp.get("init_point") or dados_mp.get("sandbox_init_point")
+            if not url:
+                app.logger.error("Mercado Pago não criou preferência: status=%s", getattr(r, "status_code", "erro"))
+                resp = jsonify({"ok": False, "erro": "Não foi possível abrir o pagamento. Tente novamente."}); resp.status_code = 502
+            else:
+                resp = jsonify({"ok": True, "checkout_url": url})
+    origem = request.headers.get("Origin", "")
+    if origem.endswith(".netlify.app"):
+        resp.headers["Access-Control-Allow-Origin"] = origem
+        resp.headers["Vary"] = "Origin"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    return resp
+
+@app.route("/pedido-pendente", methods=["POST", "OPTIONS"])
+def pedido_pendente():
+    """Guarda nome/e-mail antes do checkout; Pix pode não trazer e-mail."""
+    if request.method == "OPTIONS":
+        resp = jsonify({"ok": True})
+    else:
+        dados = request.get_json(silent=True) or {}
+        nome = str(dados.get("nome") or "").strip()[:120]
+        email = str(dados.get("email") or "").strip().lower()
+        if not nome or not email_valido(email):
+            resp = jsonify({"ok": False, "erro": "Informe nome e e-mail válidos."})
+            resp.status_code = 400
+        else:
+            registrar_pedido_pendente(nome, email)
+            resp = jsonify({"ok": True})
+    origem = request.headers.get("Origin", "")
+    if origem.endswith(".netlify.app") or origem in ("https://pernas-leves-beleza-da-aurora.netlify.app",):
+        resp.headers["Access-Control-Allow-Origin"] = origem
+        resp.headers["Vary"] = "Origin"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    return resp
 
 @app.route("/verificar", methods=["GET", "POST"])
 def verificar_agora():
