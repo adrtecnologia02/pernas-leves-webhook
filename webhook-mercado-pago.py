@@ -33,6 +33,7 @@ import os
 import smtplib
 import ssl
 import threading
+from urllib.parse import urlparse
 import uuid
 from datetime import datetime, timedelta, timezone
 import time
@@ -43,7 +44,7 @@ import requests
 from flask import Flask, jsonify, request
 
 # IDs de pagamentos já entregues, para não enviar o e-book 2 vezes.
-SENT_FILE = Path("/tmp/pernas-leves-enviados.json")
+SENT_FILE = Path(os.environ.get("SENT_FILE", "/tmp/pernas-leves-enviados.json"))
 _enviados = set()
 try:
     if SENT_FILE.exists():
@@ -82,9 +83,9 @@ def _parse_data(valor):
     except Exception:
         return None
 
-def registrar_pedido_pendente(nome, email, pedido_id=None):
+def registrar_pedido_pendente(nome, email, pedido_id=None, preco=None):
     agora = datetime.now(timezone.utc)
-    pedido = {"id": pedido_id or str(uuid.uuid4()), "nome": nome, "email": email, "criado_em": agora.isoformat(), "status": "pendente"}
+    pedido = {"id": pedido_id or str(uuid.uuid4()), "nome": nome, "email": email, "criado_em": agora.isoformat(), "status": "pendente", "preco_brl": preco}
     with _pending_lock:
         pedidos = [x for x in _ler_pendentes() if (_parse_data(x.get("criado_em")) or agora) > agora - timedelta(days=2)]
         pedidos.append(pedido)
@@ -145,6 +146,164 @@ EBOOK_PATH = os.environ.get(
     str(Path(__file__).parent / "pernas-leves-ebook.pdf"),
 )
 EBOOK_PRICE_BRL = float(os.environ.get("EBOOK_PRICE_BRL", "27"))
+# v7: preço REAL mora no servidor. EBOOK_PRICE_BRL é o valor inicial/base;
+# o admin pode alterá-lo sem novo deploy da página (ver /admin/preco).
+# A alteração fica em PRICE_FILE; num restart do Render sem disco
+# persistente ela volta ao EBOOK_PRICE_BRL — por isso, ao fixar o preço
+# definitivo, igualar também a variável no Render (não gasta crédito Netlify).
+PRICE_FILE = Path(os.environ.get("PRICE_FILE", "/tmp/pernas-leves-preco.json"))
+_price_lock = threading.Lock()
+PRECO_MIN_BRL, PRECO_MAX_BRL = 1.00, 999.99
+
+def _preco_valido(valor):
+    try:
+        v = round(float(str(valor).replace(",", ".")), 2)
+    except Exception:
+        return None
+    return v if PRECO_MIN_BRL <= v <= PRECO_MAX_BRL else None
+
+def preco_atual():
+    try:
+        v = _preco_valido(json.loads(PRICE_FILE.read_text()).get("price_brl"))
+        if v is not None:
+            return v
+    except Exception:
+        pass
+    return _preco_valido(EBOOK_PRICE_BRL) or 27.00
+
+def definir_preco(valor):
+    v = _preco_valido(valor)
+    if v is None:
+        return None
+    with _price_lock:
+        PRICE_FILE.write_text(json.dumps({"price_brl": v, "atualizado_em": datetime.now(timezone.utc).isoformat()}))
+    return v
+
+# --- v7 config remota: página carrega daqui; admin muda sem deploy ---
+CONFIG_FILE = Path(os.environ.get("CONFIG_FILE", "/tmp/pernas-leves-config.json"))
+CONFIG_PADRAO = {
+    "headline": "Pernas pesadas e inchadas no fim do dia? Comece por dentro.",
+    "subhead": "Um guia prático, em PDF, com rotina, exercícios, alimentação e cuidado com a pele — para cuidar das pernas todos os dias, em casa.",
+    "cta_text": "QUERO O E-BOOK PERNAS LEVES",
+    "whatsapp_url": os.environ.get("WHATSAPP_URL", "https://wa.me/5555962277942"),
+    "upsell_url": os.environ.get("UPSELL_URL", "https://venaliv.com.br/siteoficial?4f=1nALL027"),
+    "checkout_url": "",  # vazio = checkout dinâmico Mercado Pago (recomendado)
+    "kit3_brl": 399, "kit6_brl": 599, "kit9_brl": 799,  # só exibição (Venaliv)
+}
+_HOSTS = {
+    "whatsapp_url": ("wa.me", "api.whatsapp.com"),
+    "upsell_url": ("venaliv.com.br",),
+    "checkout_url": ("mpago.la", "mercadopago.com.br", "mercadopago.com"),
+}
+_TEXTOS = {"headline": 140, "subhead": 280, "cta_text": 80}
+
+def _url_valida(campo, valor):
+    valor = str(valor or "").strip()
+    if not valor:
+        return ""
+    u = urlparse(valor)
+    host = (u.hostname or "").lower()
+    if u.scheme != "https" or not any(host == h or host.endswith("." + h) for h in _HOSTS[campo]):
+        return None
+    return valor[:500]
+
+def _validar_config(dados, parcial=True):
+    """Valida tudo ou nada. Devolve dict limpo ou (None, erro)."""
+    if not isinstance(dados, dict) or not dados:
+        return None, "Nada para salvar."
+    limpo = {}
+    for campo, valor in dados.items():
+        if campo == "price_brl":
+            v = _preco_valido(valor)
+            if v is None: return None, "Preço do e-book inválido."
+            limpo[campo] = v
+        elif campo in _TEXTOS:
+            texto = " ".join(str(valor or "").split())
+            if not texto or len(texto) > _TEXTOS[campo] or "<" in texto or ">" in texto:
+                return None, f"Texto inválido: {campo}."
+            limpo[campo] = texto
+        elif campo in _HOSTS:
+            v = _url_valida(campo, valor)
+            if v is None: return None, f"Link inválido ou fora do domínio permitido: {campo}."
+            limpo[campo] = v
+        elif campo in ("kit3_brl", "kit6_brl", "kit9_brl"):
+            try: v = round(float(str(valor).replace(",", ".")), 2)
+            except Exception: return None, f"Valor inválido: {campo}."
+            if not 1 <= v <= 9999: return None, f"Valor inválido: {campo}."
+            limpo[campo] = v
+        else:
+            return None, f"Campo desconhecido: {campo}."
+    return limpo, None
+
+def config_atual():
+    cfg = dict(CONFIG_PADRAO)
+    try:
+        salvo = json.loads(CONFIG_FILE.read_text())
+        if isinstance(salvo, dict):
+            limpo, erro = _validar_config({k: v for k, v in salvo.items() if k != "price_brl"}) if salvo else ({}, None)
+            if not erro and limpo: cfg.update(limpo)
+    except Exception:
+        pass
+    cfg["price_brl"] = preco_atual()
+    return cfg
+
+def salvar_config(dados):
+    limpo, erro = _validar_config(dados)
+    if erro:
+        return None, erro
+    with _price_lock:
+        atual = {}
+        try: atual = json.loads(CONFIG_FILE.read_text())
+        except Exception: atual = {}
+        if not isinstance(atual, dict): atual = {}
+        preco = limpo.pop("price_brl", None)
+        atual.update(limpo)
+        CONFIG_FILE.write_text(json.dumps(atual, ensure_ascii=False))
+        if preco is not None:
+            PRICE_FILE.write_text(json.dumps({"price_brl": preco, "atualizado_em": datetime.now(timezone.utc).isoformat()}))
+    return config_atual(), None
+
+def _cors(resp):
+    origem = request.headers.get("Origin", "")
+    if origem.endswith(".netlify.app"):
+        resp.headers["Access-Control-Allow-Origin"] = origem
+        resp.headers["Vary"] = "Origin"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return resp
+
+_admin_falhas = {}
+def _admin_autorizado():
+    """Token admin só em variável de ambiente do Render (ADMIN_TOKEN).
+    Nunca vai para a página/código. Comparação em tempo constante +
+    trava simples contra tentativas repetidas por IP."""
+    esperado = os.environ.get("ADMIN_TOKEN", "")
+    if not esperado:
+        return None  # não configurado
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+    agora = time.time()
+    falhas = [t for t in _admin_falhas.get(ip, []) if agora - t < 600]
+    _admin_falhas[ip] = falhas
+    if len(falhas) >= 10:
+        return False
+    enviado = request.headers.get("Authorization", "")
+    token = enviado[7:].strip() if enviado.lower().startswith("bearer ") else ""
+    ok = bool(token) and hmac.compare_digest(token, esperado)
+    if not ok:
+        falhas.append(agora); _admin_falhas[ip] = falhas
+    return ok
+
+def _preco_do_pedido(pagamento):
+    """Preço combinado no checkout (snapshot), para mudança de preço
+    entre checkout e pagamento não barrar entrega já paga."""
+    ref = str(pagamento.get("external_reference") or "")
+    if ref:
+        for pedido in _ler_pendentes():
+            if pedido.get("id") == ref:
+                v = _preco_valido(pedido.get("preco_brl"))
+                if v is not None:
+                    return v
+    return preco_atual()
 
 SMTP_HOST = os.environ.get("SMTP_HOST", "")  # ex.: smtp.gmail.com
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
@@ -312,8 +471,9 @@ def processar_pagamento(pagamento):
     app.logger.info("Pagamento %s: status=%s valor=%s email=%s", payment_id, status, valor, email)
     if status != "approved":
         return False
-    if valor < EBOOK_PRICE_BRL:
-        app.logger.error("Valor %s abaixo de R$%s no pagamento %s", valor, EBOOK_PRICE_BRL, payment_id)
+    preco_esperado = _preco_do_pedido(pagamento)
+    if valor < preco_esperado:
+        app.logger.error("Valor %s abaixo de R$%s no pagamento %s", valor, preco_esperado, payment_id)
         return False
     pedido = None
     if not email_valido(email):
@@ -386,11 +546,12 @@ def criar_checkout():
         elif not MP_ACCESS_TOKEN:
             resp = jsonify({"ok": False, "erro": "Checkout indisponível no momento."}); resp.status_code = 503
         else:
-            pedido = registrar_pedido_pendente(nome, email)
+            preco = preco_atual()
+            pedido = registrar_pedido_pendente(nome, email, preco=preco)
             base = os.environ.get("PUBLIC_BASE_URL", request.host_url.rstrip("/"))
             sucesso = os.environ.get("SUCCESS_URL", "https://pernas-leves-beleza-da-aurora.netlify.app/obrigado.html")
             payload = {
-                "items": [{"title": "E-book Pernas Leves — Beleza da Aurora", "quantity": 1, "currency_id": "BRL", "unit_price": EBOOK_PRICE_BRL}],
+                "items": [{"title": "E-book Pernas Leves — Beleza da Aurora", "quantity": 1, "currency_id": "BRL", "unit_price": preco}],
                 "payer": {"name": nome, "email": email},
                 "external_reference": pedido["id"],
                 "notification_url": base + "/webhook/mercado-pago",
@@ -407,7 +568,7 @@ def criar_checkout():
                 app.logger.error("Mercado Pago não criou preferência: status=%s", getattr(r, "status_code", "erro"))
                 resp = jsonify({"ok": False, "erro": "Não foi possível abrir o pagamento. Tente novamente."}); resp.status_code = 502
             else:
-                resp = jsonify({"ok": True, "checkout_url": url})
+                resp = jsonify({"ok": True, "checkout_url": url, "price_brl": preco})
     origem = request.headers.get("Origin", "")
     if origem.endswith(".netlify.app"):
         resp.headers["Access-Control-Allow-Origin"] = origem
@@ -415,6 +576,67 @@ def criar_checkout():
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
     resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
     return resp
+
+@app.route("/preco", methods=["GET", "OPTIONS"])
+def preco_publico():
+    """Preço vigente para a página exibir. Fonte da verdade: servidor."""
+    if request.method == "OPTIONS":
+        return _cors(jsonify({"ok": True}))
+    v = preco_atual()
+    return _cors(jsonify({"ok": True, "price_brl": v, "display": f"R$ {v:.2f}".replace(".", ",")}))
+
+@app.route("/admin/preco", methods=["GET", "POST", "OPTIONS"])
+def admin_preco():
+    """Administrador muda o preço sem deploy da página.
+    Exige Authorization: Bearer <ADMIN_TOKEN do Render>. Sem token
+    configurado, endpoint fica desligado (503) — nunca aberto."""
+    if request.method == "OPTIONS":
+        return _cors(jsonify({"ok": True}))
+    autorizado = _admin_autorizado()
+    if autorizado is None:
+        resp = jsonify({"ok": False, "erro": "Admin não configurado no servidor."}); resp.status_code = 503
+        return _cors(resp)
+    if not autorizado:
+        resp = jsonify({"ok": False, "erro": "Não autorizado."}); resp.status_code = 401
+        return _cors(resp)
+    if request.method == "GET":
+        return _cors(jsonify({"ok": True, "price_brl": preco_atual()}))
+    dados = request.get_json(silent=True) or {}
+    # Só aceita o novo preço; qualquer outro campo do navegador é ignorado.
+    novo = definir_preco(dados.get("price_brl"))
+    if novo is None:
+        resp = jsonify({"ok": False, "erro": f"Preço inválido. Use entre R$ {PRECO_MIN_BRL:.2f} e R$ {PRECO_MAX_BRL:.2f}."}); resp.status_code = 400
+        return _cors(resp)
+    app.logger.info("Preço alterado pelo admin para R$%.2f", novo)
+    return _cors(jsonify({"ok": True, "price_brl": novo, "display": f"R$ {novo:.2f}".replace(".", ",")}))
+
+@app.route("/config", methods=["GET", "OPTIONS"])
+def config_publica():
+    """Config que a página carrega (preço, links, textos). Sem segredos."""
+    if request.method == "OPTIONS":
+        return _cors(jsonify({"ok": True}))
+    return _cors(jsonify({"ok": True, "config": config_atual()}))
+
+@app.route("/admin/config", methods=["GET", "POST", "OPTIONS"])
+def admin_config():
+    """Admin altera valores/links/textos sem deploy. Token do Render."""
+    if request.method == "OPTIONS":
+        return _cors(jsonify({"ok": True}))
+    autorizado = _admin_autorizado()
+    if autorizado is None:
+        resp = jsonify({"ok": False, "erro": "Admin não configurado no servidor."}); resp.status_code = 503
+        return _cors(resp)
+    if not autorizado:
+        resp = jsonify({"ok": False, "erro": "Não autorizado."}); resp.status_code = 401
+        return _cors(resp)
+    if request.method == "GET":
+        return _cors(jsonify({"ok": True, "config": config_atual()}))
+    cfg, erro = salvar_config(request.get_json(silent=True) or {})
+    if erro:
+        resp = jsonify({"ok": False, "erro": erro}); resp.status_code = 400
+        return _cors(resp)
+    app.logger.info("Config alterada pelo admin")
+    return _cors(jsonify({"ok": True, "config": cfg}))
 
 @app.route("/pedido-pendente", methods=["POST", "OPTIONS"])
 def pedido_pendente():
@@ -470,7 +692,7 @@ def webhook_mercado_pago():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "servico": "pernas-leves-webhook"}), 200
+    return jsonify({"ok": True, "servico": "pernas-leves-webhook", "versao": "v7", "price_brl": preco_atual()}), 200
 
 
 if __name__ == "__main__":
